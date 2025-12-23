@@ -456,31 +456,50 @@ class ChunkIterator:
       )
 
     # Append tokens to the chunk up to the max_char_buffer.
-    start_of_new_line = -1
-    for token_index in range(curr_chunk.start_index, sentence.end_index):
-      if self.tokenized_text.tokens[token_index].first_token_after_newline:
-        start_of_new_line = token_index
-      test_chunk = create_token_interval(
-          curr_chunk.start_index, token_index + 1
-      )
-      if self._tokens_exceed_buffer(test_chunk):
-        # Only break at newline if: 1) newline exists (> 0) and
-        # 2) it's after chunk start (prevents empty intervals)
-        if start_of_new_line > 0 and start_of_new_line > curr_chunk.start_index:
-          # Terminate the curr_chunk at the start of the most recent newline.
-          curr_chunk = create_token_interval(
-              curr_chunk.start_index, start_of_new_line
-          )
-        self.sentence_iter = SentenceIterator(
-            self.tokenized_text, curr_token_pos=curr_chunk.end_index
-        )
-        self.broken_sentence = True
-        return TextChunk(
-            token_interval=curr_chunk,
-            document=self.document,
-        )
+    # We use binary search to find the longest chunk that fits.
+    # The search range is [curr_chunk.start_index + 1, sentence.end_index].
+    # We know that at least one token fits (checked above).
+    low = curr_chunk.start_index + 1
+    high = sentence.end_index
+    best_end = low
+
+    while low <= high:
+      mid = (low + high) // 2
+      test_chunk = create_token_interval(curr_chunk.start_index, mid)
+      if not self._tokens_exceed_buffer(test_chunk):
+        best_end = mid
+        low = mid + 1
       else:
-        curr_chunk = test_chunk
+        high = mid - 1
+
+    # If the best we can do is the entire remaining sentence, then we take it
+    # all and let the next loop handle merging with subsequent sentences.
+    if best_end == sentence.end_index:
+      curr_chunk = create_token_interval(curr_chunk.start_index, best_end)
+    else:
+      # If we can't take the whole sentence, we have to break it.
+      # The token at `best_end` (index) is the first one that causes overflow
+      # (or is out of bounds if best_end reached end, but here best_end <
+      # sentence.end_index).
+      # We scan backwards from `best_end` to find a newline to break at.
+      # We look for a newline in [start + 1, best_end].
+      # We check `best_end` itself because if it is a newline start,
+      # it's a perfect place to break (we exclude it).
+      split_point = best_end
+      for i in range(best_end, curr_chunk.start_index, -1):
+        if self.tokenized_text.tokens[i].first_token_after_newline:
+          split_point = i
+          break
+
+      curr_chunk = create_token_interval(curr_chunk.start_index, split_point)
+      self.sentence_iter = SentenceIterator(
+          self.tokenized_text, curr_token_pos=curr_chunk.end_index
+      )
+      self.broken_sentence = True
+      return TextChunk(
+          token_interval=curr_chunk,
+          document=self.document,
+      )
 
     if self.broken_sentence:
       self.broken_sentence = False

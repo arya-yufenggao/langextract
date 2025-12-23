@@ -83,6 +83,7 @@ Prerequisites:
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urljoin
@@ -257,8 +258,9 @@ class OllamaLanguageModel(base_model.BaseLanguageModel):
       Lists of ScoredOutputs.
     """
     combined_kwargs = self.merge_kwargs(kwargs)
+    max_workers = combined_kwargs.pop('max_workers', 4)
 
-    for prompt in batch_prompts:
+    def _process_prompt(prompt: str) -> Sequence[core_types.ScoredOutput]:
       try:
         response = self._ollama_query(
             prompt=prompt,
@@ -269,11 +271,23 @@ class OllamaLanguageModel(base_model.BaseLanguageModel):
             model_url=self._model_url,
             **combined_kwargs,
         )
-        yield [core_types.ScoredOutput(score=1.0, output=response['response'])]
+        return [core_types.ScoredOutput(score=1.0, output=response['response'])]
       except Exception as e:
         raise exceptions.InferenceRuntimeError(
             f'Ollama API error: {str(e)}', original=e
         ) from e
+
+    # If there's only one prompt, don't use the thread pool overhead
+    if len(batch_prompts) == 1:
+      yield _process_prompt(batch_prompts[0])
+      return
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers
+    ) as executor:
+      # Map preserves order of results to match prompts order
+      for result in executor.map(_process_prompt, batch_prompts):
+        yield result
 
   def _ollama_query(
       self,
